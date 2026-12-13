@@ -310,15 +310,28 @@ function evaluate(n, trades) { const closed = trades.filter(t => !t.open), [c1, 
   else if (three && sT.n >= 10 && sV.n >= 5 && sF.n >= 5 && sN.pf >= 1.15 && ts >= 1.3 && mc >= 0.90) v = "WEAK";
   else if (sN.n >= 15 && sN.exp > 0 && sF.exp > 0 && sN.pf >= 1.10 && ts >= 1 && mc >= 0.80) v = "WATCH";
   return { all: stats(closed), train: sT, val: sV, final: sF, new: sN, verdict: v, ts, mc }; }
+// Random-entry control (idea: beat a coin-flip entry using the SAME stop/target/cost rules, out of sample)
+function randPool(D, mult, cost, c1) { const rnd = rng32(11), pool = { 1: [], "-1": [] }, n = D.n;
+  for (const dir of [1, -1]) for (let k = 0; k < 300; k++) { const e = c1 + Math.floor(rnd() * (n - 2 - c1)); if (e < 2 || e >= n - 1 || !(D.atr[e - 1] > 0)) continue;
+    const s = newTrade(dir, D.O[e], D.atr[e - 1], mult); let j = e; while (j < n) { onBar(s, D.O[j], D.H[j], D.L[j], D.C[j], D.atr[j], false); if (s.done) break; j++; }
+    const x = s.done ? s.exit : D.C[n - 1]; pool[dir].push(grossPct(s, x) - cost); }
+  return pool; }
+function ctlP(nw, pool) { const K = nw.length; if (K < 5 || pool[1].length < 50) return 1; const nl = nw.filter(t => t.dir === 1).length, ns = K - nl, mean = nw.reduce((a, t) => a + t.ret, 0) / K, rnd = rng32(23); let ge = 0; const B = 300;
+  for (let b = 0; b < B; b++) { let sum = 0; for (let k = 0; k < nl; k++) sum += pool[1][(rnd() * pool[1].length) | 0]; for (let k = 0; k < ns; k++) sum += pool["-1"][(rnd() * pool["-1"].length) | 0]; if (sum / K >= mean) ge++; } return ge / B; }
+function sqn(r) { const n = r.length; if (n < 3) return 0; const m = r.reduce((a, b) => a + b, 0) / n; let q = 0; for (const x of r) q += (x - m) * (x - m); const sd = Math.sqrt(q / (n - 1)); return sd === 0 ? 0 : Math.sqrt(n) * m / sd; }
 const ATRMULT = m => m <= 15 ? 1.5 : m <= 60 ? 1.8 : m <= 240 ? 2.0 : 2.2;
-function runLab(D, cfg) { const mult = ATRMULT(D.minutes), cost = cfg.cost, [c1] = cuts(D.n), res = {}, errors = [];
+function runLab(D, cfg) { let pool = null; const mult = ATRMULT(D.minutes), cost = cfg.cost, [c1] = cuts(D.n), res = {}, errors = [];
   const all = SPECS.concat([{ name: SETUP_NAME, family: "setup", desc: "Score 30+ + 10-bar breakout + ADX 20+. PROVEN NAHI: sirf trial.", variants: [null], fn: D2 => setupSignal(D2) }]);
   for (const sp of all) { let best = null;
     for (const p of sp.variants) { try { const sig = sp.fn(D, p), t = backtest(D, sig, mult, cost);
       const tr = t.filter(x => !x.open && x.e < c1 && x.x <= c1); const sc = tr.length >= 10 ? tr.reduce((a, b) => a + b.ret, 0) / tr.length * Math.sqrt(tr.length) : -99 + tr.length;
       if (!best || sc > best.sc) best = { sc, p, sig, t }; } catch (e) { errors.push(sp.name + ": " + e.message); } }
     if (!best) continue; const ev = evaluate(D.n, best.t); if (sp.name === SETUP_NAME && ev.verdict === "FAIL") ev.verdict = "SETUP";
-    res[sp.name] = Object.assign(ev, { sig: best.sig, trades: best.t, params: best.p === null ? "-" : JSON.stringify(best.p), family: sp.family, desc: sp.desc }); }
+    const nw = best.t.filter(t => !t.open && t.e >= c1); ev.sqn = sqn(nw.map(t => t.ret)); ev.expR = nw.length ? nw.reduce((a, t) => a + t.R, 0) / nw.length : 0; ev.ctl = null; ev.note = "";
+    if (ev.verdict === "PASS" || ev.verdict === "WEAK" || ev.verdict === "WATCH") { pool = pool || randPool(D, mult, cost, c1); ev.ctl = ctlP(nw, pool);
+      if (ev.ctl > 0.30) { ev.note = `random entry se behtar nahi (p=${ev.ctl.toFixed(2)}): ${ev.verdict} → FAIL`; ev.verdict = "FAIL"; }
+      else if (ev.ctl > 0.10 && (ev.verdict === "PASS" || ev.verdict === "WEAK")) { ev.note = `random-entry control kamzor (p=${ev.ctl.toFixed(2)}): ${ev.verdict} → WATCH`; ev.verdict = "WATCH"; } }
+    res[sp.name] = Object.assign(ev, { fn: sp.fn, pbest: best.p, sig: best.sig, trades: best.t, params: best.p === null ? "-" : JSON.stringify(best.p), family: sp.family, desc: sp.desc }); }
   return { res, errors, mult }; }
 
 // ---------- live signals, analysis, decision ----------
@@ -327,6 +340,10 @@ function liveSignals(res, n, maxAge) { const out = {};
   for (const [name, r] of Object.entries(res)) { let dir = 0, age = -1;
     for (let k = 0; k <= maxAge; k++) { const i = n - 1 - k; if (i < 1) break; const a = r.sig.le[i], b = r.sig.se[i]; if (a && !b) { dir = 1; age = k; break; } if (b && !a) { dir = -1; age = k; break; } }
     out[name] = { dir, age, lx: !!r.sig.lx[n - 1], sx: !!r.sig.sx[n - 1] }; }
+  return out; }
+function previewSignals(Dp, lab) { const out = [], i = Dp.n - 1;
+  for (const [name, r] of Object.entries(lab.res)) { if (!(r.verdict === "PASS" || r.verdict === "WEAK" || r.verdict === "WATCH") || !r.fn) continue;
+    try { const g = r.fn(Dp, r.pbest), a = g.le[i], b = g.se[i]; if (a && !b) out.push({ name, dir: 1, verdict: r.verdict }); else if (b && !a) out.push({ name, dir: -1, verdict: r.verdict }); } catch (e) { } }
   return out; }
 function pivots(D, left = 4, right = 4, look = 400) { const hi = [], lo = [], n = D.n, s = Math.max(left, n - look);
   for (let i = s; i < n - right; i++) { let ph = true, pl = true;
@@ -342,7 +359,7 @@ function levelsOf(D, price) { const i = D.n - 1, atr = D.atr[i], pv = pivots(D),
 function pctRank(a, i, look = 200) { const s = Math.max(0, i - look + 1); let c = 0, t = 0; for (let k = s; k <= i; k++) { if (a[k] === a[k]) { t++; if (a[k] <= a[i]) c++; } } return t ? c / t : NaN; }
 function analyze(D) { const i = D.n - 1, c = D.C[i], e20 = D.ema(20)[i], e50 = D.ema(50)[i], e200 = D.ema(200)[i], adx = D.adx[i], rsi = D.rsi[i];
   const atrp = D.atr[i] / c * 100, atrArr = new Float64Array(D.n); for (let k = 0; k < D.n; k++) atrArr[k] = D.atr[k] / D.C[k];
-  const volRel = D.vsma[i] > 0 ? D.V[i] / D.vsma[i] : NaN, bw = new Float64Array(D.n); for (let k = 0; k < D.n; k++) bw[k] = (D.bb.up[k] - D.bb.lo[k]) / D.bb.mid[k];
+  const rt = rvolTod(D), volRel = rt === rt ? rt : (D.vsma[i] > 0 ? D.V[i] / D.vsma[i] : NaN), bw = new Float64Array(D.n); for (let k = 0; k < D.n; k++) bw[k] = (D.bb.up[k] - D.bb.lo[k]) / D.bb.mid[k];
   const regime = adx >= 25 ? (D.pdi[i] > D.mdi[i] ? "Uptrend (strong)" : "Downtrend (strong)") : adx < 18 ? "Range / sideways" : "Weak trend / transition";
   const obvUp = D.obv[i] > D.obv[Math.max(0, i - 20)];
   const rows = [
@@ -352,7 +369,7 @@ function analyze(D) { const i = D.n - 1, c = D.C[i], e20 = D.ema(20)[i], e50 = D
     ["MACD", D.mhist[i] > 0 ? "Bullish" : "Bearish", `hist ${D.mhist[i].toFixed(1)}`],
     ["Volatility", atrp > 1.2 ? "High" : atrp < 0.4 ? "Low" : "Normal", `ATR ${atrp.toFixed(2)}% · percentile ${(pctRank(atrArr, i) * 100).toFixed(0)}`],
     ["Squeeze (BB width)", pctRank(bw, i) < 0.15 ? "Squeeze (breakout ban sakta hai)" : "Normal", `BB width percentile ${(pctRank(bw, i) * 100).toFixed(0)}`],
-    ["Volume", volRel > 1.5 ? "High" : volRel < 0.6 ? "Low" : "Normal", `last candle ${isNaN(volRel) ? "n/a" : volRel.toFixed(2)}x avg · OBV ${obvUp ? "rising" : "falling"}`],
+    ["Volume", volRel > 1.5 ? "High" : volRel < 0.6 ? "Low" : "Normal", `last candle ${isNaN(volRel) ? "n/a" : volRel.toFixed(2)}x normal (is time-of-day ke hisaab se) · OBV ${obvUp ? "rising" : "falling"}`],
     ["Vs 200 EMA", c > e200 ? "Above" : "Below", `${((c / e200 - 1) * 100).toFixed(1)}%`],
     ["Daily VWAP (UTC)", c > D.vwap[i] ? "Above" : "Below", isNaN(D.vwap[i]) ? "n/a" : D.vwap[i].toFixed(0)]];
   return { regime, rows, score: D.score[i], atrp, rsi, adx }; }
@@ -362,7 +379,7 @@ function htfScoreFor(minutes, bias) { const want = minutes <= 15 ? ["60", "240"]
 
 const DEFAULT_CFG = { maxAge: 1, chase: 0.5, allowShort: true, useWatch: true, useSetup: true, maxPriceAge: 20, cost: 0.12 };
 // returns {state: BUY|SELL|WAIT|DATA, reasons[], plan, tierCounts, chosen, ignored[], watch}
-function decide(x) { const { D, lab, price, priceAgeS, now, htf } = x, cfg = Object.assign({}, DEFAULT_CFG, x.cfg || {}), out = { state: "WAIT", reasons: [], plan: null, chosen: null, ignored: [], tierCounts: {}, watch: null, alt: [] };
+function decide0(x) { const { D, lab, price, priceAgeS, now, htf } = x, cfg = Object.assign({}, DEFAULT_CFG, x.cfg || {}), out = { state: "WAIT", reasons: [], plan: null, chosen: null, ignored: [], tierCounts: {}, watch: null, alt: [] };
   if (!D || D.n < 300) { out.state = "DATA"; out.reasons.push(`Candles kam hain (${D ? D.n : 0}). Kam se kam 300 chahiye.`); return out; }
   if (!(price > 0)) { out.state = "DATA"; out.reasons.push("Live price nahi mila (sab data source fail)."); return out; }
   if (priceAgeS > cfg.maxPriceAge) { out.state = "DATA"; out.reasons.push(`Live price ${Math.round(priceAgeS)}s purana hai (limit ${cfg.maxPriceAge}s). Ye WAIT nahi, DATA PROBLEM hai.`); return out; }
@@ -400,6 +417,52 @@ function decide(x) { const { D, lab, price, priceAgeS, now, htf } = x, cfg = Obj
   out.reasons.push(`${ch.name} ${ch.age ? `(${ch.age} candle pehle)` : "(abhi-abhi band candle)"} → ${dir > 0 ? "BUY/LONG" : "SELL/SHORT"} · grade ${ch.verdict}.`);
   return out; }
 
+
+// ---------- time-of-day relative volume (slot in 24h, baseline = same slot, previous days) ----------
+function rvolTod(D, days = 14) { const n = D.n, i = n - 1, ms = D.minutes * 60000; if (ms >= 86400000) return NaN; const per = Math.round(86400000 / ms), slot = k => Math.round((D.T[k] % 86400000) / ms); const sl = slot(i); let sum = 0, c = 0;
+  for (let k = i - per; k >= 0 && c < days; k -= per) { if (slot(k) !== sl) continue; sum += D.V[k]; c++; } return c >= 3 && sum > 0 ? D.V[i] / (sum / c) : NaN; }
+// ---------- protections (explainable no-trade reasons) ----------
+function protections(o) { const { closed, open, cfg, now, coin, tfMin, capital, equity } = o, why = [], day = new Date(now).toISOString().slice(0, 10);
+  if (open.length >= cfg.maxOpen) why.push(`max open positions (${cfg.maxOpen})`);
+  if (open.some(p => p.sym === coin)) why.push(coin + " me pehle se position khuli hai");
+  const heat = open.reduce((a, p) => a + Math.max(0, p.dir * (p.entry - p.curSl)) * p.qty, 0); if (equity > 0 && heat / equity * 100 >= cfg.heatPct) why.push(`portfolio heat ${(heat / equity * 100).toFixed(1)}% ≥ limit ${cfg.heatPct}%`);
+  const td = closed.filter(t => t.closedDay === day), pnl = td.reduce((a, t) => a + t.net, 0); if (pnl <= -capital * cfg.dayLossPct / 100) why.push(`aaj ka loss limit (${cfg.dayLossPct}%) hit`);
+  if (td.length + open.filter(p => p.openDay === day).length >= cfg.dayTrades) why.push(`aaj ke max trades (${cfg.dayTrades})`);
+  let ls = 0; for (let i = closed.length - 1; i >= 0 && closed[i].net <= 0; i--) ls++; if (ls >= cfg.lossStreak) why.push(`lagatar ${ls} loss: pause`);
+  const mine = closed.filter(t => t.sym === coin), last = mine[mine.length - 1], cd = Math.max(15, 2 * tfMin) * 60000; if (last && now - last.closedAt < cd) why.push(`cooldown: ${coin} abhi exit hua, ${Math.ceil((cd - (now - last.closedAt)) / 60000)} min baaki`);
+  const sg = closed.filter(t => now - t.closedAt < 24 * 3600000 && t.net < 0 && /Stop-loss/.test(t.reason)); if (sg.length >= 3 && now - sg[sg.length - 1].closedAt < 6 * 3600000) why.push(`stop-loss guard: 24h me ${sg.length} stop-loss, 6 ghante pause`);
+  const w = closed.filter(t => now - t.closedAt < 7 * 86400000); if (w.length >= 4) { let eq = 0, pk = 0, dd = 0; for (const t of w) { eq += t.net; pk = Math.max(pk, eq); dd = Math.min(dd, eq - pk); } if (-dd / capital * 100 >= cfg.ddPct && now - w[w.length - 1].closedAt < 24 * 3600000) why.push(`7-din drawdown ${(-dd / capital * 100).toFixed(1)}% ≥ ${cfg.ddPct}%: 24h pause`); }
+  return why; }
+// ---------- decision wrapper: adds the named setup-check (gates) ----------
+function decide(x) { const out = decide0(x), cfg = Object.assign({}, DEFAULT_CFG, x.cfg || {}), D = x.D, G = [], g = (n, s, v) => G.push({ n, s, v: v || "" });
+  if (!D) { out.gates = G; return out; }
+  g("Candles", D.n >= 300 ? "pass" : "fail", `${D.n} (min 300)`); g("Price fresh", x.priceAgeS <= cfg.maxPriceAge ? "pass" : "fail", `${Math.round(x.priceAgeS)}s (limit ${cfg.maxPriceAge}s)`);
+  if (D.n >= 300) { const lag = (x.now - (D.T[D.n - 1] + D.minutes * 60000)) / 60000, lim = Math.max(D.minutes * 1.5, 3); g("Candle feed fresh", lag <= lim ? "pass" : "fail", `${lag.toFixed(1)} min (limit ${lim.toFixed(0)})`); }
+  const tc = out.tierCounts || {}; if (tc.PASS !== undefined) { const v = tc.PASS + tc.WEAK + tc.WATCH; g("Validated strategies", v > 0 ? "pass" : "warn", `PASS ${tc.PASS} · WEAK ${tc.WEAK} · WATCH ${tc.WATCH}`); g("Fresh trigger", out.chosen ? "pass" : "fail", out.chosen ? out.chosen.name : "koi nahi"); }
+  if (out.plan && !out.plan.missed) g("No chase", "pass", `${out.plan.chase.toFixed(2)} ATR (limit ${cfg.chase})`); else if (out.plan) g("No chase", "fail", `${out.plan.chase.toFixed(2)} ATR (limit ${cfg.chase})`);
+  if (out.chosen) { const h = x.htf; g("Higher timeframe", h === null || h === undefined ? "na" : out.chosen.dir * h >= 15 ? "pass" : out.chosen.dir * h <= -25 ? "warn" : "pass", h === null || h === undefined ? "n/a" : `score ${h.toFixed(0)}`);
+    if (out.chosen.r && out.chosen.r.ctl !== null && out.chosen.r.ctl !== undefined) g("Beats random entry", out.chosen.r.ctl <= 0.10 ? "pass" : "warn", `p=${out.chosen.r.ctl.toFixed(2)}`); }
+  const rv = x.rvol; if (rv !== undefined) g("Volume (time-of-day)", rv !== rv ? "na" : rv < 0.5 ? "warn" : "pass", rv !== rv ? "n/a" : `${rv.toFixed(2)}x normal`);
+  const dv = x.deriv; if (dv && dv.funding != null) { const f = dv.funding * 100, bad = out.chosen && ((out.chosen.dir > 0 && f > 0.05) || (out.chosen.dir < 0 && f < -0.05)); g("Funding rate", bad ? "warn" : "pass", `${f.toFixed(4)}%${bad ? " (bheed isi taraf)" : ""}`); } else if (dv) g("Funding rate", "na", "n/a");
+  if (x.protect) g("Protections", x.protect.length ? "fail" : "pass", x.protect.length ? x.protect.join("; ") : "sab theek");
+  if (x.protect && x.protect.length && (out.state === "BUY" || out.state === "SELL")) out.guardWarn = x.protect;
+  out.gates = G; return out; }
+// ---------- signal ledger: append-only, hash-chained, settled later on closed candles ----------
+function h2(str) { let a = 0x811c9dc5, b = 0x01000193 ^ 0xdeadbeef; for (let i = 0; i < str.length; i++) { const c = str.charCodeAt(i); a = Math.imul(a ^ c, 16777619); b = Math.imul(b ^ c, 2246822519) ^ (a >>> 13); } return ((a >>> 0).toString(16).padStart(8, "0") + (b >>> 0).toString(16).padStart(8, "0")); }
+function ledgerAppend(list, rec) { const prev = list.length ? list[list.length - 1].hash : "GENESIS"; const body = JSON.stringify([rec.id, rec.t, rec.coin, rec.tf, rec.strategy, rec.grade, rec.dir, rec.entry, rec.stop, rec.t1, rec.t2, rec.atr, rec.mult, prev]);
+  const r = Object.assign({}, rec, { prev, hash: h2(body), res: null }); list.push(r); return r; }
+function ledgerVerify(list) { let prev = "GENESIS"; for (const r of list) { const body = JSON.stringify([r.id, r.t, r.coin, r.tf, r.strategy, r.grade, r.dir, r.entry, r.stop, r.t1, r.t2, r.atr, r.mult, prev]); if (r.prev !== prev || r.hash !== h2(body)) return false; prev = r.hash; } return true; }
+// settle on candles whose open time >= rec.startT (the first candle that opens AFTER the signal was issued)
+function ledgerSettle(rec, D, cost, horizon) { if (rec.res && rec.res.done) return rec; const st = rec.st || (rec.st = { s: E_newTrade(rec), last: rec.startT - 1, bars: 0 }); const s = st.s;
+  for (let i = 0; i < D.n; i++) { if (D.T[i] <= st.last || D.T[i] < rec.startT) continue; st.last = D.T[i]; st.bars++; onBar(s, D.O[i], D.H[i], D.L[i], D.C[i], D.atr[i], false);
+    if (s.done) { const ret = grossPct(s, s.exit) - cost; rec.res = { done: true, why: s.reason, ret, R: ret / (s.risk / s.entry * 100), bars: st.bars }; return rec; }
+    if (st.bars >= horizon) { const ret = grossPct(s, D.C[i]) - cost; rec.res = { done: true, why: "Time exit", ret, R: ret / (s.risk / s.entry * 100), bars: st.bars }; return rec; } }
+  rec.res = { done: false, bars: st.bars, t1: s.t1Done }; return rec; }
+function E_newTrade(r) { const s = newTrade(r.dir, r.entry, r.atr, r.mult); s.stop = r.stop; s.curSl = r.stop; s.t1 = r.t1; s.t2 = r.t2; s.risk = Math.abs(r.entry - r.stop); return s; }
+function ledgerStats(list) { const done = list.filter(r => r.res && r.res.done), by = {}; let w = 0, gw = 0, gl = 0, sr = 0;
+  for (const r of done) { const g = by[r.grade] || (by[r.grade] = { n: 0, w: 0, R: 0 }); g.n++; g.R += r.res.R; if (r.res.ret > 0) { w++; g.w++; gw += r.res.ret; } else gl -= r.res.ret; sr += r.res.R; }
+  return { total: list.length, settled: done.length, open: list.length - done.length, win: done.length ? w / done.length * 100 : NaN, avgR: done.length ? sr / done.length : NaN, pf: gl > 0 ? gw / gl : (gw > 0 ? 99 : NaN), by }; }
+
 // ---------- paper account ----------
 function sizePosition(o) { const risk$ = o.capital * o.riskPct / 100 * (o.factor || 1), stopD = Math.abs(o.entry - o.stop), cost = o.entry * (o.feePct * 2 + o.slipPct * 2) / 100, per = stopD + cost;
   let qty = per > 0 ? risk$ / per : 0; const cap = o.capital * o.lev / o.entry, capped = qty > cap; if (capped) qty = cap; return { qty, riskUsd: qty * stopD, notional: qty * o.entry, capped, wanted$: risk$ }; }
@@ -420,7 +483,7 @@ function aggregate(raw, k) { const T = [], O = [], H = [], L = [], C = [], V = [
   const bucket = raw.T.map(t => Math.floor(t / (step * (raw._base || 3600000)))); let i = 0;
   while (i < n) { let j = i; while (j + 1 < n && bucket[j + 1] === bucket[i]) j++; if (j - i + 1 === k) { T.push(raw.T[i]); O.push(raw.O[i]); let h = -Infinity, l = Infinity, v = 0; for (let q = i; q <= j; q++) { h = Math.max(h, raw.H[q]); l = Math.min(l, raw.L[q]); v += raw.V[q]; } H.push(h); L.push(l); C.push(raw.C[j]); V.push(v); } i = j + 1; }
   return { T, O, H, L, C, V }; }
-return { ema, sma, rma, rsiF, atrF, adxF, macdF, supertrend, bundle, SPECS, SETUP_NAME, runLab, decide, liveSignals, analyze, levelsOf, mtfBias, htfScoreFor, DEFAULT_CFG, R, newTrade, onBar, backtest, evaluate, sizePosition, openPosition, stepPosition, closeManual, floating, acctStats, aggregate, ATRMULT, TIER, scoreSeries, pivots };
+return { previewSignals, rvolTod, protections, ledgerAppend, ledgerVerify, ledgerSettle, ledgerStats, ema, sma, rma, rsiF, atrF, adxF, macdF, supertrend, bundle, SPECS, SETUP_NAME, runLab, decide, liveSignals, analyze, levelsOf, mtfBias, htfScoreFor, DEFAULT_CFG, R, newTrade, onBar, backtest, evaluate, sizePosition, openPosition, stepPosition, closeManual, floating, acctStats, aggregate, ATRMULT, TIER, scoreSeries, pivots };
 })();
 if (typeof module !== "undefined") module.exports = Engine;
 
@@ -434,9 +497,9 @@ const COINS = { BTC: { bn: "BTCUSDT", cb: "BTC-USD", dcx: "B-BTC_USDT", dcxm: "B
 const TFS = [{ k: "5", m: 5, l: "5m", bn: "5m", cb: 300, dcx: "5m", pages: 4 }, { k: "15", m: 15, l: "15m", bn: "15m", cb: 900, dcx: "15m", pages: 4 }, { k: "60", m: 60, l: "1h", bn: "1h", cb: 3600, dcx: "1h", pages: 4 }, { k: "240", m: 240, l: "4h", bn: "4h", cb: -1, dcx: "4h", pages: 3 }, { k: "1440", m: 1440, l: "1d", bn: "1d", cb: 86400, dcx: "1d", pages: 2 }];
 const SOURCES = ["Binance", "Coinbase", "CoinDCX"];
 const BN_HOSTS = ["https://data-api.binance.vision", "https://api.binance.com"];
-const DEF = { capital: 10000, riskPct: 2, lev: 1, feePct: 0.1, slipPct: 0.03, cost: 0.12, maxAge: 1, chase: 0.5, allowShort: true, useWatch: true, useSetup: true, maxPriceAge: 20, poll: 3, auto: false, autoTfs: ["15", "60", "240"], alerts: true, sound: true, maxOpen: 3, dayLossPct: 5, dayTrades: 8, lossStreak: 4, theme: "auto" };
+const DEF = { capital: 10000, riskPct: 2, lev: 1, feePct: 0.1, slipPct: 0.03, cost: 0.12, maxAge: 1, chase: 0.5, allowShort: true, useWatch: true, useSetup: true, maxPriceAge: 20, poll: 3, auto: false, autoTfs: ["15", "60", "240"], alerts: true, sound: true, maxOpen: 3, dayLossPct: 5, dayTrades: 8, lossStreak: 4, heatPct: 6, ddPct: 8, horizon: 60, theme: "auto" };
 let cfg = Object.assign({}, DEF);
-const ST = { coin: "BTC", tf: "15", tab: "sig", src: "Binance", srcFail: {}, price: null, priceT: 0, priceErr: "", offset: 0, offsetOk: false, data: {}, busy: {}, log: [], seen: {}, acct: { open: [], closed: [], nid: 1 }, lastErr: "", scan: {}, chartN: 90, chartOff: 0, switching: false, pfail: 0 };
+const ST = { coin: "BTC", tf: "15", tab: "sig", src: "Binance", srcFail: {}, price: null, priceT: 0, priceErr: "", offset: 0, offsetOk: false, data: {}, busy: {}, log: [], seen: {}, acct: { open: [], closed: [], nid: 1 }, lastErr: "", scan: {}, ledger: [], deriv: null, chartN: 90, chartOff: 0, switching: false, pfail: 0 };
 const now = () => Date.now() + ST.offset;
 function lsGet(k, d) { try { const v = localStorage.getItem(k); return v ? JSON.parse(v) : d; } catch (e) { return d; } }
 function lsSet(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) { } }
@@ -465,36 +528,82 @@ async function fetchPrice(src, coin) { const c = COINS[coin];
   if (src === "Coinbase") { if (!c.cb) throw new Error("n/a"); const j = await getJSON(`https://api.exchange.coinbase.com/products/${c.cb}/ticker`, 6000); return +j.price; }
   if (src === "CoinDCX") { const j = await getJSON("https://api.coindcx.com/exchange/ticker", 6000); const m = j.find(x => x.market === c.dcxm); if (!m) throw new Error("pair nahi"); return +m.last_price; } }
 async function syncClock() { try { const j = await bnGet("/api/v3/time"); const off = j.serverTime - Date.now(); ST.offset = Math.abs(off) > 2000 ? off : 0; ST.offsetOk = true; if (Math.abs(off) > 2000) logE(`Phone clock ${Math.round(off / 1000)}s ka antar: server time use ho raha hai`); } catch (e) { ST.offsetOk = false; } }
-function splitClosed(raw, tf) { const t = now(), n = raw.T.length; let k = n; if (n && raw.T[n - 1] + tf.m * 60000 > t) k = n - 1; const sl = a => a.slice(0, k); return { closed: { T: sl(raw.T), O: sl(raw.O), H: sl(raw.H), L: sl(raw.L), C: sl(raw.C), V: sl(raw.V) }, forming: k < n ? { T: raw.T[k], O: raw.O[k], H: raw.H[k], L: raw.L[k], C: raw.C[k], V: raw.V[k] } : null }; }
+function splitClosed(raw, tf, hintT) { const t = now(), n = raw.T.length; let k = n; if (n && raw.T[n - 1] + tf.m * 60000 > t && !(hintT >= raw.T[n - 1])) k = n - 1; const sl = a => a.slice(0, k); return { closed: { T: sl(raw.T), O: sl(raw.O), H: sl(raw.H), L: sl(raw.L), C: sl(raw.C), V: sl(raw.V) }, forming: k < n ? { T: raw.T[k], O: raw.O[k], H: raw.H[k], L: raw.L[k], C: raw.C[k], V: raw.V[k] } : null }; }
 function mergeRaw(raw, add) { const idx = new Map(raw.T.map((t, i) => [t, i])); for (let i = 0; i < add.T.length; i++) { const t = add.T[i]; if (idx.has(t)) { const j = idx.get(t); raw.O[j] = add.O[i]; raw.H[j] = add.H[i]; raw.L[j] = add.L[i]; raw.C[j] = add.C[i]; raw.V[j] = add.V[i]; } else if (!raw.T.length || t > raw.T[raw.T.length - 1]) { raw.T.push(t); raw.O.push(add.O[i]); raw.H.push(add.H[i]); raw.L.push(add.L[i]); raw.C.push(add.C[i]); raw.V.push(add.V[i]); } } }
 const dkey = (coin, tf) => ST.src + "|" + coin + "|" + tf;
 function slot(coin, tf) { return ST.data[dkey(coin, tf)]; }
+function processSlot(s, tf) { const sp = splitClosed(s.raw, tf, s.hintT); s.forming = sp.forming; s.closed = sp.closed;
+  const sig = s.closed.T.length + ":" + s.closed.T[s.closed.T.length - 1] + ":" + cfg.cost;
+  if (sig !== s.sig && s.closed.T.length >= 60) { s.sig = sig; const t0 = performance.now(); s.D = E.bundle(s.closed, tf.m); s.lab = E.runLab(s.D, { cost: cfg.cost }); s.labMs = performance.now() - t0; s.newBar = true; if (s.lab.errors.length) logE("strategy errors: " + s.lab.errors[0]); return true; } return false; }
 async function loadTf(coin, tfk, full) {
   const tf = tfo(tfk), key = dkey(coin, tfk); if (ST.busy[key]) return; ST.busy[key] = 1;
   try { let s = ST.data[key];
-    if (!s || full) { const raw = await fetchCandles(ST.src, coin, tf, tf.pages); if (raw.T.length < 50) throw new Error("bahut kam candles (" + raw.T.length + ")"); s = ST.data[key] = { raw, loadedAt: Date.now(), sig: "" }; }
+    if (!s || full || s.needFull) { const raw = await fetchCandles(ST.src, coin, tf, tf.pages); if (raw.T.length < 50) throw new Error("bahut kam candles (" + raw.T.length + ")"); s = ST.data[key] = { raw, loadedAt: Date.now(), sig: "" }; }
     else { const add = await fetchCandles(ST.src, coin, tf, 1, 5); mergeRaw(s.raw, add); s.loadedAt = Date.now(); }
-    const sp = splitClosed(s.raw, tf); s.forming = sp.forming; s.closed = sp.closed;
-    const sig = s.closed.T.length + ":" + s.closed.T[s.closed.T.length - 1] + ":" + cfg.cost;
-    if (sig !== s.sig) { s.sig = sig; await new Promise(r => setTimeout(r, 0)); const t0 = performance.now(); s.D = E.bundle(s.closed, tf.m); s.lab = E.runLab(s.D, { cost: cfg.cost }); s.labMs = performance.now() - t0; s.newBar = true; if (s.lab.errors.length) logE("strategy errors: " + s.lab.errors[0]); }
+    s.needFull = false; await new Promise(r => setTimeout(r, 0)); processSlot(s, tf);
     s.err = ""; ST.srcFail[ST.src] = 0;
   } catch (e) { const s = ST.data[key]; if (s) s.err = e.message; ST.lastErr = `${ST.src} ${coin} ${tf.l}: ${e.message}`; logE(ST.lastErr); ST.srcFail[ST.src] = (ST.srcFail[ST.src] || 0) + 1; }
   finally { ST.busy[key] = 0; }
 }
+
+// ---------------- realtime layer (WebSocket + candle-close watcher + early preview) ----------------
+const WS_HOSTS = ["wss://data-stream.binance.vision/stream?streams=", "wss://stream.binance.com:9443/stream?streams="];
+function upsertBar(s, tf, b) { const r = s.raw, n = r.T.length, ms = tf.m * 60000;
+  if (n && r.T[n - 1] === b.T) { r.O[n - 1] = b.O; r.H[n - 1] = b.H; r.L[n - 1] = b.L; r.C[n - 1] = b.C; r.V[n - 1] = b.V; }
+  else if (!n || b.T > r.T[n - 1]) { if (n && b.T - r.T[n - 1] > ms * 1.5) s.needFull = true; r.T.push(b.T); r.O.push(b.O); r.H.push(b.H); r.L.push(b.L); r.C.push(b.C); r.V.push(b.V); } }
+function parseBook(bids, asks) { if (!bids || !asks || !bids.length || !asks.length) return; let b = 0, a = 0; for (const x of bids) b += +x[0] * +x[1]; for (const x of asks) a += +x[0] * +x[1]; const t = a + b; ST.ob = { coin: ST.coin, imb: t > 0 ? (b - a) / t : 0, t: Date.now() }; }
+function wsConnect() {
+  if (ST.ws) { try { ST.ws.onclose = null; ST.ws.onmessage = null; ST.ws.onerror = null; ST.ws.close(); } catch (e) { } ST.ws = null; }
+  ST.wsOk = false; clearTimeout(ST.wsTimer);
+  if (ST.src !== "Binance" || typeof WebSocket === "undefined") return;
+  const coin = ST.coin, c = COINS[coin].bn.toLowerCase(), host = WS_HOSTS[(ST.wsHost || 0) % WS_HOSTS.length];
+  const url = host + [c + "@miniTicker", c + "@depth10@1000ms"].concat(TFS.map(t => `${c}@kline_${t.bn}`)).join("/");
+  let opened = false, ws; try { ws = new WebSocket(url); } catch (e) { return; } ST.ws = ws;
+  ws.onopen = () => { if (ws !== ST.ws) return; opened = true; ST.wsOk = true; ST.wsLast = Date.now(); logE("WebSocket live: " + host.split("/")[2]); head(); };
+  ws.onerror = () => { };
+  ws.onclose = () => { if (ws !== ST.ws) return; ST.wsOk = false; if (!opened) ST.wsHost = (ST.wsHost || 0) + 1; ST.wsTimer = setTimeout(() => { if (ST.src === "Binance" && ST.coin === coin) wsConnect(); }, opened ? 2000 : 6000); head(); };
+  ws.onmessage = ev => { if (ws !== ST.ws || ST.coin !== coin) return; ST.wsLast = Date.now(); let m; try { m = JSON.parse(ev.data); } catch (e) { return; } const st = m.stream || "", d = m.data; if (!d) return;
+    if (st.endsWith("@miniTicker")) { const p = +d.c; if (p > 0) { ST.price = p; ST.priceT = Date.now(); ST.priceErr = ""; ST.pfail = 0; if (d.o > 0) ST.chg24 = (p - +d.o) / +d.o * 100; pxTick(); } }
+    else if (st.includes("@depth")) parseBook(d.bids || d.b, d.asks || d.a);
+    else if (st.includes("@kline_") && d.k) { const k = d.k, tf = TFS.find(t => t.bn === k.i), s = tf && slot(coin, tf.k); if (!s || !s.raw || !s.closed) return;
+      upsertBar(s, tf, { T: k.t, O: +k.o, H: +k.h, L: +k.l, C: +k.c, V: +k.v });
+      if (k.x) { s.hintT = k.t; if (processSlot(s, tf)) { tickPaper(); scanSignals(); settleLedger(); render(); } else if (s.needFull) { loadTf(coin, tf.k, true).then(() => { tickPaper(); scanSignals(); render(); }); } }
+      else if (!s.closed.T.length || k.t > s.closed.T[s.closed.T.length - 1]) s.forming = { T: k.t, O: +k.o, H: +k.h, L: +k.l, C: +k.c, V: +k.v }; } };
+}
+function pxTick() { const el = $("#px"); if (el) el.textContent = fmtP(ST.price); const a = $("#ageline"); if (a) a.textContent = ageText(); }
+function candleLeft() { const ms = tfo(ST.tf).m * 60000, r = ms - (now() % ms), s = Math.max(0, Math.floor(r / 1000)), m = Math.floor(s / 60), h = Math.floor(m / 60); return h > 0 ? `${h}h ${m % 60}m` : `${m}:${String(s % 60).padStart(2, "0")}`; }
+function ageText() { const age = priceAge(), ok = age <= cfg.maxPriceAge; return (ST.priceT ? (ok ? `live ${age < 1 ? "<1" : age.toFixed(0)}s` : `STALE ${age > 999 ? "" : age.toFixed(0) + "s"}`) : "price nahi mila") + ` · candle close ${candleLeft()}`; }
+// candle band hote hi (1-1.5s ke andar) naya candle REST se bhi mangwa leta hai - WebSocket na chale tab bhi.
+function watchBars() { if (ST.switching) return; const t = now();
+  for (const tf of TFS) { const s = slot(ST.coin, tf.k); if (!s || !s.raw || !s.closed) continue; const ms = tf.m * 60000, bs = Math.floor(t / ms) * ms, need = bs - ms, lc = s.closed.T.length ? s.closed.T[s.closed.T.length - 1] : 0;
+    if (lc >= need) { s.tries = 0; continue; } if (t - bs < 600 || ST.busy[dkey(ST.coin, tf.k)]) continue;
+    const gap = (s.tries || 0) < 8 ? 1200 : 6000; if (Date.now() - (s.lastTry || 0) < gap) continue; s.lastTry = Date.now(); s.tries = (s.tries || 0) + 1;
+    loadTf(ST.coin, tf.k, false).then(() => { tickPaper(); scanSignals(); settleLedger(); render(); }); } }
+// Early preview: forming (adhoori) candle par validated strategies chalake dekhta hai. Confirm NAHI hota, repaint ho sakta hai. Paper trade / ledger me kabhi nahi jaata.
+function updatePreview() { ST.prev = null; const s = slot(ST.coin, ST.tf), tf = tfo(ST.tf); if (!s || !s.D || !s.lab || !s.forming || !s.closed) return;
+  const f = s.forming, lc = s.closed.T[s.closed.T.length - 1]; if (f.T !== lc + tf.m * 60000) return; const c = s.closed;
+  try { const Dp = E.bundle({ T: c.T.concat(f.T), O: c.O.concat(f.O), H: c.H.concat(f.H), L: c.L.concat(f.L), C: c.C.concat(f.C), V: c.V.concat(f.V) }, tf.m);
+    const live = E.liveSignals(s.lab.res, s.D.n, cfg.maxAge); const list = E.previewSignals(Dp, s.lab).filter(x => !(live[x.name] && live[x.name].dir === x.dir));
+    if (list.length) ST.prev = { tf: ST.tf, coin: ST.coin, list, T: f.T }; } catch (e) { logE("preview: " + e.message); } }
 async function pollPrice() { const src = ST.src, coin = ST.coin;
   try { const p = await fetchPrice(src, coin); if (!(p > 0)) throw new Error("bad price"); if (src === ST.src && coin === ST.coin) { ST.price = p; ST.priceT = Date.now(); ST.priceErr = ""; ST.pfail = 0; } }
   catch (e) { ST.priceErr = `${src}: ${e.message}`; ST.pfail++; logE("price fail " + ST.priceErr); if (ST.pfail >= 3 && !ST.switching) await failover(); } }
 async function failover() { ST.switching = true; try { const order = SOURCES.filter(s => s !== ST.src && (s !== "Coinbase" || COINS[ST.coin].cb));
-    for (const s of order) { try { const p = await fetchPrice(s, ST.coin); if (p > 0) { logE(`Source badla: ${ST.src} → ${s}`); ST.src = s; ST.price = p; ST.priceT = Date.now(); ST.pfail = 0; ST.priceErr = ""; ST.srcSwitchAt = Date.now(); await loadAll(); return; } } catch (e) { } }
+    for (const s of order) { try { const p = await fetchPrice(s, ST.coin); if (p > 0) { logE(`Source badla: ${ST.src} → ${s}`); ST.src = s; ST.price = p; ST.priceT = Date.now(); ST.pfail = 0; ST.priceErr = ""; ST.srcSwitchAt = Date.now(); wsConnect(); await loadAll(); return; } } catch (e) { } }
     ST.pfail = 0; } finally { ST.switching = false; } }
 async function loadAll() { const order = [ST.tf, ...TFS.map(t => t.k).filter(k => k !== ST.tf)]; for (const k of order) { await loadTf(ST.coin, k, false); render(); } }
 
+async function pollDeriv() { const c = COINS[ST.coin], d = { funding: null, oi: null, fng: null, fngTxt: "", t: Date.now(), coin: ST.coin };
+  try { const j = await getJSON(`https://fapi.binance.com/fapi/v1/premiumIndex?symbol=${c.bn}`, 7000); d.funding = +j.lastFundingRate; } catch (e) { logE("funding n/a: " + e.message); }
+  try { const j = await getJSON(`https://fapi.binance.com/fapi/v1/openInterest?symbol=${c.bn}`, 7000); d.oi = +j.openInterest; } catch (e) { }
+  try { const j = await getJSON("https://api.alternative.me/fng/?limit=1", 7000); d.fng = +j.data[0].value; d.fngTxt = j.data[0].value_classification; } catch (e) { }
+  ST.deriv = d; }
 // ---------------- decisions ----------------
 function ecfg() { return { maxAge: cfg.maxAge, chase: cfg.chase, allowShort: cfg.allowShort, useWatch: cfg.useWatch, useSetup: cfg.useSetup, maxPriceAge: cfg.maxPriceAge, cost: cfg.cost }; }
 function biasAll(coin) { const Ds = {}; for (const t of TFS) { const s = slot(coin, t.k); if (s && s.D) Ds[t.k] = s.D; } return E.mtfBias(Ds); }
 function decisionFor(coin, tfk, price, priceAgeS) { const s = slot(coin, tfk), tf = tfo(tfk);
   if (!s || !s.D) return { state: "DATA", reasons: [s && s.err ? "Data load fail: " + s.err : (ST.busy[dkey(coin, tfk)] ? "Candles load ho rahi hain…" : "Candles abhi load nahi hui.")], tierCounts: {}, ignored: [], loading: !!ST.busy[dkey(coin, tfk)] };
-  const bias = biasAll(coin), htf = E.htfScoreFor(tf.m, bias); const d = E.decide({ D: s.D, lab: s.lab, price, priceAgeS, now: now(), htf, cfg: ecfg() }); d.htf = htf; d.bias = bias; return d; }
+  const bias = biasAll(coin), htf = E.htfScoreFor(tf.m, bias); const dv = ST.deriv && ST.deriv.coin === coin ? ST.deriv : null, d = E.decide({ D: s.D, lab: s.lab, price, priceAgeS, now: now(), htf, cfg: ecfg(), deriv: dv || (ST.deriv ? { funding: null } : null), rvol: E.rvolTod(s.D), protect: protectFor(coin, tf.m) }); d.htf = htf; d.bias = bias; return d; }
 function priceAge() { return ST.priceT ? (Date.now() - ST.priceT) / 1000 : 9999; }
 function curDecision() { return decisionFor(ST.coin, ST.tf, ST.price, priceAge()); }
 
@@ -503,11 +612,8 @@ function loadAcct() { const a = lsGet("btcm_acct", null); if (a && a.open) ST.ac
 function saveAcct() { lsSet("btcm_acct", ST.acct); }
 function equity() { return cfg.capital + ST.acct.closed.reduce((a, t) => a + t.net, 0); }
 function today() { return new Date().toISOString().slice(0, 10); }
-function guards(coin) { const A = ST.acct, why = []; if (A.open.length >= cfg.maxOpen) why.push(`max open positions (${cfg.maxOpen})`);
-  if (A.open.some(p => p.sym === coin)) why.push(coin + " me pehle se position khuli hai");
-  const td = A.closed.filter(t => t.closedDay === today()), pnl = td.reduce((a, t) => a + t.net, 0); if (pnl <= -cfg.capital * cfg.dayLossPct / 100) why.push(`aaj ka loss limit (${cfg.dayLossPct}%) hit`);
-  if (td.length + A.open.filter(p => p.openDay === today()).length >= cfg.dayTrades) why.push(`aaj ke max trades (${cfg.dayTrades})`);
-  let ls = 0; for (let i = A.closed.length - 1; i >= 0 && A.closed[i].net <= 0; i--) ls++; if (ls >= cfg.lossStreak) why.push(`lagatar ${ls} loss: auto pause (manual trade allowed)`); return why; }
+function protectFor(coin, tfMin) { return E.protections({ closed: ST.acct.closed, open: ST.acct.open, cfg, now: Date.now(), coin, tfMin, capital: cfg.capital, equity: equity() }); }
+function guards(coin) { return protectFor(coin, tfo(ST.tf).m); }
 function openPaper(coin, tfk, d, auto) { const p = d.plan, ch = d.chosen; if (!p || !(d.state === "BUY" || (d.state === "SELL" && !p.noShort))) return "Trade plan valid nahi."; const g = guards(coin); if (g.length && auto) return g.join("; ");
   const sz = E.sizePosition({ capital: equity(), riskPct: cfg.riskPct, lev: cfg.lev, entry: p.entry, stop: p.stop, feePct: cfg.feePct, slipPct: cfg.slipPct, factor: p.factor }); if (!(sz.qty > 0)) return "Quantity zero.";
   const s = slot(coin, tfk), pos = E.openPosition(p, sz, { id: ST.acct.nid++, sym: coin, tf: tfk, strategy: ch.name, verdict: ch.verdict, now: Date.now(), lastBarT: s.D.T[s.D.n - 1], auto }, cfg); pos.openDay = today(); pos.riskUsd = sz.riskUsd; pos.capped = sz.capped; ST.acct.open.push(pos); saveAcct(); logE(`PAPER ${p.dir > 0 ? "BUY" : "SELL"} ${coin} ${tfo(tfk).l} ${ch.name}`); return null; }
@@ -525,8 +631,14 @@ function manualExit(id) { const p = ST.acct.open.find(x => x.id === id); if (!p)
 function beep() { try { const a = new (window.AudioContext || window.webkitAudioContext)(), o = a.createOscillator(), g = a.createGain(); o.connect(g); g.connect(a.destination); o.frequency.value = 880; g.gain.value = 0.08; o.start(); o.stop(a.currentTime + 0.18); } catch (e) { } }
 function notify(title, body) { if (!cfg.alerts) return; try { if (navigator.vibrate) navigator.vibrate([120, 60, 120]); } catch (e) { } if (cfg.sound) beep(); try { if ("Notification" in window && Notification.permission === "granted") new Notification(title, { body }); } catch (e) { } const b = $("#toast"); if (b) { b.textContent = title + " · " + body; b.hidden = false; setTimeout(() => b.hidden = true, 9000); } }
 function alert_(m) { const b = $("#toast"); if (b) { b.textContent = m; b.hidden = false; setTimeout(() => b.hidden = true, 6000); } }
+function ledgerLoad() { const l = lsGet("btcm_ledger", []); ST.ledger = Array.isArray(l) ? l : []; }
+function ledgerSave() { lsSet("btcm_ledger", ST.ledger.slice(-400)); }
+function recordLedger(coin, t, d, s) { const ms = t.m * 60000, key = coin + t.k + d.chosen.name + d.state + s.D.T[s.D.n - 1 - d.chosen.age]; if (ST.ledger.some(r => r.key === key)) return;
+  const p = d.plan; E.ledgerAppend(ST.ledger, { id: ST.ledger.length ? ST.ledger[ST.ledger.length - 1].id + 1 : 1, key, t: Date.now(), coin, tf: t.k, strategy: d.chosen.name, grade: d.chosen.verdict, dir: p.dir, entry: p.entry, stop: p.stop, t1: p.t1, t2: p.t2, atr: p.atr, mult: p.mult, startT: Math.floor(now() / ms) * ms + ms,
+    ev: { score: Math.round(d.analysis ? d.analysis.score : 0), adx: d.analysis ? Math.round(d.analysis.adx) : null, rsi: d.analysis ? Math.round(d.analysis.rsi) : null, htf: d.htf == null ? null : Math.round(d.htf), src: ST.src, ctl: d.chosen.r.ctl } }); ledgerSave(); }
+function settleLedger() { let ch = false; for (const r of ST.ledger) { if (r.res && r.res.done) continue; const s = slot(r.coin, r.tf); if (!s || !s.D) continue; E.ledgerSettle(r, s.D, cfg.cost, cfg.horizon); ch = true; } if (ch) ledgerSave(); }
 function scanSignals() { for (const t of TFS) { const s = slot(ST.coin, t.k); if (!s || !s.D) continue; const d = decisionFor(ST.coin, t.k, ST.price, priceAge()); if (d.state !== "BUY" && d.state !== "SELL") continue; if (d.state === "SELL" && d.plan && d.plan.noShort) continue;
-    const key = ST.coin + t.k + d.chosen.name + d.state + s.D.T[s.D.n - 1 - d.chosen.age]; if (ST.seen[key]) continue; ST.seen[key] = 1;
+    const key = ST.coin + t.k + d.chosen.name + d.state + s.D.T[s.D.n - 1 - d.chosen.age]; if (ST.seen[key]) continue; ST.seen[key] = 1; recordLedger(ST.coin, t, d, s);
     notify(`${ST.coin} ${t.l} ${d.state}`, `${d.chosen.name} (${d.chosen.verdict}) entry ${fmtP(d.plan.entry)} SL ${fmtP(d.plan.stop)}`); logE(`SIGNAL ${ST.coin} ${t.l} ${d.state} ${d.chosen.name}`);
     if (cfg.auto && cfg.autoTfs.includes(t.k) && (d.chosen.verdict !== "SETUP" || cfg.useSetup)) { const err = openPaper(ST.coin, t.k, d, true); if (err) logE("auto paper skip: " + err); } } }
 
@@ -534,8 +646,8 @@ function scanSignals() { for (const t of TFS) { const s = slot(ST.coin, t.k); if
 const tabs = ["sig", "scan", "chart", "paper", "lab", "set"];
 function setTab(t) { ST.tab = t; if (t === "set") renderSet(); tabs.forEach(x => { $("#t-" + x).classList.toggle("on", x === t); }); document.querySelectorAll("#nav button").forEach(b => b.classList.toggle("on", b.dataset.t === t)); render(); window.scrollTo(0, 0); }
 function head() { $("#px").textContent = fmtP(ST.price); const age = priceAge(), ok = age <= cfg.maxPriceAge;
-  $("#srcline").innerHTML = `<span class="dot ${ok ? "ok" : "bad"}"></span>${esc(ST.src)}${ST.src !== "Binance" ? " (backup)" : ""} · ${ST.coin}${ST.src === "Coinbase" ? "-USD" : "/USDT"}`;
-  $("#ageline").textContent = ST.priceT ? (ok ? `live · ${age.toFixed(0)}s` : `STALE ${age > 999 ? "" : age.toFixed(0) + "s"}`) : "price nahi mila";
+  $("#srcline").innerHTML = `<span class="dot ${ok ? "ok" : "bad"}"></span>${esc(ST.src)}${ST.src !== "Binance" ? " (backup)" : ""}${ST.wsOk ? " · WS" : ""} · ${ST.coin}${ST.src === "Coinbase" ? "-USD" : "/USDT"}`;
+  $("#ageline").textContent = ageText();
   $("#tfchips").innerHTML = TFS.map(t => { const d = slot(ST.coin, t.k) && slot(ST.coin, t.k).D ? decisionFor(ST.coin, t.k, ST.price, priceAge()) : null; const mk = d && (d.state === "BUY" ? " ▲" : d.state === "SELL" ? " ▼" : ""); return `<button class="chip ${t.k === ST.tf ? "on" : ""}" data-tf="${t.k}" role="tab" aria-selected="${t.k === ST.tf}">${t.l}${mk || ""}</button>`; }).join(""); }
 function brainSummary(d, s) { const a = d.analysis; if (!a) return ""; const tf = tfo(ST.tf), b = d.bias || {}, parts = [];
   parts.push(`${ST.coin} ${tf.l}: ${a.regime.toLowerCase()}, RSI ${a.rsi.toFixed(0)}, ADX ${a.adx.toFixed(0)}.`);
@@ -551,19 +663,23 @@ function renderSig() { const el = $("#t-sig"), d = curDecision(), s = slot(ST.co
     <div class="big ${d.state === "BUY" ? "up" : d.state === "SELL" ? "dn" : ""}" style="margin-top:8px">${big}</div>
     <ul class="why">${d.reasons.map(r => `<li>${esc(r)}</li>`).join("")}${d.plan && d.plan.notes ? d.plan.notes.map(r => `<li class="warn">${esc(r)}</li>`).join("") : ""}</ul>`;
     if (p && (d.state === "BUY" || d.state === "SELL")) { const rr = x => Math.abs(x - p.entry) / p.risk, sz = E.sizePosition({ capital: equity(), riskPct: cfg.riskPct, lev: cfg.lev, entry: p.entry, stop: p.stop, feePct: cfg.feePct, slipPct: cfg.slipPct, factor: p.factor }); const sl = Math.abs(p.entry - p.stop) / p.entry * 100;
+      if (cfg.lev > 1) { const liq = p.entry * (1 - p.dir * (1 / cfg.lev - 0.005)); if (p.dir === 1 ? liq >= p.stop : liq <= p.stop) h += `<div class="banner bad">LIQUIDATION DANGER: ${cfg.lev}x leverage par liquidation (${fmtP(liq)}) stop-loss (${fmtP(p.stop)}) se pehle aa jayegi. Safe leverage: ${Math.max(1, Math.floor(75 / Math.max(sl, 0.5)))}x ya kam.</div>`; }
       h += `<div class="grid"><div class="kv"><b>Entry</b><span class="num">${fmtP(p.entry)}</span></div><div class="kv"><b>Stop-loss</b><span class="num dn">${fmtP(p.stop)}</span><small> −${sl.toFixed(2)}%</small></div><div class="kv"><b>Target 1 · aadha book</b><span class="num up">${fmtP(p.t1)}</span><small> ${rr(p.t1).toFixed(1)}R</small></div><div class="kv"><b>Target 2 · baaki</b><span class="num up">${fmtP(p.t2)}</span><small> ${rr(p.t2).toFixed(1)}R</small></div><div class="kv"><b>Quantity</b><span class="num">${sz.qty.toFixed(ST.coin === "BTC" ? 5 : 3)} ${ST.coin}</span><small> ≈ ${sz.notional.toFixed(0)} USDT${sz.capped ? " (capital cap)" : ""}</small></div><div class="kv"><b>Asli risk</b><span class="num">${sz.riskUsd.toFixed(2)} USDT</span><small> ${(sz.riskUsd / equity() * 100).toFixed(2)}% of equity</small></div></div>
       <p class="tag" style="margin:8px 0 0">T1 par 50% exit, stop entry par (breakeven) aur uske baad 1 ATR trail. T2 par baaki. Stop kabhi aage nahi khiskaya jata.</p>
       <div class="row" style="margin-top:10px"><button class="pri" id="openp">Paper trade kholo</button><button id="copyp">Plan copy</button></div>`; }
     else if (d.plan && d.plan.missed) h += `<div class="banner">Signal ban chuka tha par price bhaag gaya: entry zone <b class="num">${fmtP(d.plan.sigClose)}</b> (±${(cfg.chase).toFixed(1)} ATR). Wapas aaye tab hi lo.${d.plan.limit ? `<br>Limit-entry plan: entry <b class="num">${fmtP(d.plan.limit.entry)}</b> · SL <b class="num">${fmtP(d.plan.limit.stop)}</b> · T1 <b class="num">${fmtP(d.plan.limit.t1)}</b> · T2 <b class="num">${fmtP(d.plan.limit.t2)}</b>` : ""}</div>`;
     if (d.state === "WAIT" && d.watch) { const w = d.watch; h += `<div class="grid"><div class="kv"><b>BUY watch (close above)</b><span class="num up">${fmtP(w.resistance[0] ? w.resistance[0].p : w.hh20)}</span></div><div class="kv"><b>SELL watch (close below)</b><span class="num dn">${fmtP(w.support[0] ? w.support[0].p : w.ll20)}</span></div></div><p class="tag">Ye levels "signal" nahi, sirf dhyaan dene ke liye hain. Order tabhi banta hai jab koi validated strategy candle close par fire kare.</p>`; }
+    if (d.gates && d.gates.length) h += `<details open><summary>Setup check (har gate)</summary><table>${d.gates.map(g => `<tr><td style="width:22px">${g.s === "pass" ? "<span class='up'>✔</span>" : g.s === "fail" ? "<span class='dn'>✖</span>" : g.s === "warn" ? "<span class='warn'>!</span>" : "<span class='mut'>–</span>"}</td><td>${esc(g.n)}</td><td class="mut">${esc(g.v)}</td></tr>`).join("")}</table></details>`;
+    if (d.guardWarn) h += `<div class="banner">Protections ne auto paper rok diya: ${esc(d.guardWarn.join("; "))}. Manual paper trade phir bhi khul sakta hai.</div>`;
     if (d.tierCounts && d.tierCounts.PASS !== undefined) h += `<p class="tag" style="margin-top:8px">Validated: PASS ${d.tierCounts.PASS} · WEAK ${d.tierCounts.WEAK} · WATCH ${d.tierCounts.WATCH} · SETUP ${d.tierCounts.SETUP} · FAIL ${d.tierCounts.FAIL} (${s && s.lab ? Object.keys(s.lab.res).length : 0} strategies, ${s && s.D ? s.D.n : 0} candles)</p>`;
     if (d.ignored && d.ignored.length) h += `<details><summary>Ignore hue signals (${d.ignored.length})</summary><ul class="why">${d.ignored.map(r => `<li class="mut">${esc(r)}</li>`).join("")}</ul></details>`;
     if (d.chosen) { const r = d.chosen.r, n = r.new; h += `<details open><summary>Is strategy ka out-of-sample record</summary><div class="grid"><div class="kv"><b>Trades</b><span>${n.n}</span></div><div class="kv"><b>Win %</b><span>${f2(n.win, 0)}%</span></div><div class="kv"><b>Profit factor</b><span>${f2(n.pf)}</span></div><div class="kv"><b>Avg / trade</b><span>${signed(n.exp, 2)}%</span></div><div class="kv"><b>t-stat</b><span>${f2(r.ts)}</span></div><div class="kv"><b>MC profit odds</b><span>${f2(r.mc * 100, 0)}%</span></div></div><p class="tag">Ye pichhle data ke numbers hain (kharcha ${cfg.cost}% ke baad). Future ki guarantee nahi.</p></details>`; }
     h += `</div>`; }
   const pos = ST.acct.open.filter(p => p.sym === ST.coin); for (const p of pos) h += posCard(p);
-  if (d.analysis) { h += `<div class="card"><h3>Market brain</h3><p style="margin:0 0 8px">${esc(brainSummary(d, s))}</p><div class="row" style="margin-bottom:6px">${TFS.map(t => { const b = (d.bias || {})[t.k]; return `<span class="pill ${b ? (b.label === "Bullish" ? "PASS" : b.label === "Bearish" ? "SELL" : "WAIT") : ""}">${t.l} ${b ? b.label : "…"}</span>`; }).join("")}</div><div class="scroll"><table>${d.analysis.rows.map(r => `<tr><td>${esc(r[0])}</td><td><b>${esc(r[1])}</b></td><td class="mut">${esc(r[2])}</td></tr>`).join("")}</table></div><p class="tag">Confluence score ${d.analysis.score.toFixed(0)} (−100..+100). Ye probability nahi, indicators ka sum hai.</p></div>`;
+  if (ST.prev && ST.prev.coin === ST.coin && ST.prev.tf === ST.tf && s && s.forming && s.forming.T === ST.prev.T && !(d.state === "BUY" || d.state === "SELL")) h += `<div class="card" style="border-color:var(--warn)"><h3>Early preview · CONFIRM NAHI <span>close ${candleLeft()}</span></h3>${ST.prev.list.map(x => `<div class="row" style="margin:4px 0"><span class="pill ${x.dir > 0 ? "BUY" : "SELL"}">${x.dir > 0 ? "BUY" : "SELL"}</span><span class="pill ${x.verdict}">${x.verdict}</span><span>${esc(x.name)}</span></div>`).join("")}<p class="tag" style="margin:6px 0 0">Candle abhi chal raha hai. Yeh sirf pehli jhalak hai, candle band hone par badal ya hat sakti hai. Isse paper trade ya ledger me entry NAHI hoti. Asli signal candle close par upar wale card me aayega.</p></div>`;
+  if (d.analysis) { h += `<div class="card"><h3>Market brain</h3><p style="margin:0 0 8px">${esc(brainSummary(d, s))}</p><div class="row" style="margin-bottom:6px">${TFS.map(t => { const b = (d.bias || {})[t.k]; return `<span class="pill ${b ? (b.label === "Bullish" ? "PASS" : b.label === "Bearish" ? "SELL" : "WAIT") : ""}">${t.l} ${b ? b.label : "…"}</span>`; }).join("")}</div><div class="scroll"><table>${d.analysis.rows.map(r => `<tr><td>${esc(r[0])}</td><td><b>${esc(r[1])}</b></td><td class="mut">${esc(r[2])}</td></tr>`).join("")}</table></div>${ST.ob && ST.ob.coin === ST.coin && Date.now() - ST.ob.t < 8000 ? `<p class="tag">Orderbook (top 10): ${ST.ob.imb > 0.1 ? "buyers bhaari" : ST.ob.imb < -0.1 ? "sellers bhaari" : "balanced"} (${(ST.ob.imb * 100).toFixed(0)}%) · sirf jaankari, signal me nahi judta</p>` : ""}${ST.deriv && ST.deriv.coin === ST.coin ? `<p class="tag">Derivatives: funding ${ST.deriv.funding == null ? "n/a (block?)" : (ST.deriv.funding * 100).toFixed(4) + "%"} · open interest ${ST.deriv.oi == null ? "n/a" : Math.round(ST.deriv.oi).toLocaleString() + " " + ST.coin} · Fear&Greed ${ST.deriv.fng == null ? "n/a" : ST.deriv.fng + " (" + esc(ST.deriv.fngTxt) + ")"}</p>` : ""}<p class="tag">Confluence score ${d.analysis.score.toFixed(0)} (−100..+100). Ye probability nahi, indicators ka sum hai.</p></div>`;
     const w = d.watch; if (w) h += `<div class="card"><h3>Key levels</h3><div class="grid"><div class="kv"><b>Resistance</b><span class="num">${w.resistance.map(x => fmtP(x.p)).join(" · ") || "--"}</span></div><div class="kv"><b>Support</b><span class="num">${w.support.map(x => fmtP(x.p)).join(" · ") || "--"}</span></div><div class="kv"><b>20-bar high / low</b><span class="num">${fmtP(w.hh20)} / ${fmtP(w.ll20)}</span></div><div class="kv"><b>Supertrend</b><span class="num">${fmtP(w.st)}</span></div><div class="kv"><b>VWAP (UTC day)</b><span class="num">${fmtP(w.vwap)}</span></div><div class="kv"><b>Prev day H / L</b><span class="num">${fmtP(w.pdh)} / ${fmtP(w.pdl)}</span></div></div></div>`; }
-  el.innerHTML = h; const r = $("#retry"); if (r) r.onclick = () => { ST.lastErr = ""; loadAll(); pollPrice(); }; const g = $("#gotoset"); if (g) g.onclick = () => { setTab("set"); runSelfCheck(); };
+  if (el._h === h) return; el._h = h; el.innerHTML = h; const r = $("#retry"); if (r) r.onclick = () => { ST.lastErr = ""; loadAll(); pollPrice(); }; const g = $("#gotoset"); if (g) g.onclick = () => { setTab("set"); runSelfCheck(); };
   const op = $("#openp"); if (op) op.onclick = () => { const err = openPaper(ST.coin, ST.tf, d, false); if (err) alert_(err); else { setTab("paper"); } };
   const cp = $("#copyp"); if (cp) cp.onclick = () => { const p = d.plan, t = `${ST.coin} ${tf.l} ${d.state} (${d.chosen.name}, ${d.chosen.verdict})\nEntry ${fmtP(p.entry)}\nSL ${fmtP(p.stop)}\nT1 ${fmtP(p.t1)} (50% exit)\nT2 ${fmtP(p.t2)}`; try { navigator.clipboard.writeText(t).then(() => alert_("Copy ho gaya"), () => alert_(t)); } catch (e) { alert_(t); } }; }
 function posCard(p) { const px = p.sym === ST.coin ? ST.price : null, fl = px ? E.floating(p, px) : null, tfl = tfo(p.tf).l;
@@ -578,12 +694,15 @@ function renderScan() { const el = $("#t-scan"); let rows = ""; for (const t of 
 async function scanCoins() { const msg = $("#scanmsg"); ST.scan = {}; const tfk = ST.tf; for (const coin of Object.keys(COINS)) { if (coin === ST.coin) continue; if (ST.src === "Coinbase" && !COINS[coin].cb) continue; if (msg) msg.textContent = coin + " check ho raha…"; try { await loadTf(coin, tfk, false); const p = await fetchPrice(ST.src, coin); const d = decisionFor(coin, tfk, p, 0); ST.scan[coin] = { state: d.state, txt: d.chosen ? `${d.chosen.name} (${d.chosen.verdict}) entry ${fmtP(d.plan.entry)} SL ${fmtP(d.plan.stop)}` : (d.reasons[0] || "").slice(0, 80) }; } catch (e) { ST.scan[coin] = { state: "DATA", txt: e.message }; } renderScan(); } const m2 = $("#scanmsg"); if (m2) m2.textContent = "Ho gaya"; }
 function renderLab() { const el = $("#t-lab"), s = slot(ST.coin, ST.tf); if (!s || !s.lab) { el.innerHTML = `<div class="card">Load ho raha hai…</div>`; return; }
   const rows = Object.entries(s.lab.res).map(([n, r]) => ({ n, r })).sort((a, b) => E.TIER[b.r.verdict] - E.TIER[a.r.verdict] || b.r.new.pf - a.r.new.pf); const live = E.liveSignals(s.lab.res, s.D.n, cfg.maxAge);
-  el.innerHTML = `<div class="card"><h3>${ST.coin} ${tfo(ST.tf).l} · ${rows.length} strategies · ${s.D.n} candles</h3><p class="tag">Har strategy 50% train / 25% validation / 25% final par jaanchi gayi, kharcha ${cfg.cost}% round-trip. Sirf PASS/WEAK/WATCH (aur gated SETUP) signal de sakte hain. FAIL kabhi nahi.</p><div class="scroll"><table><tr><th>Strategy</th><th>Grade</th><th class="r">Trades</th><th class="r">Win%</th><th class="r">PF</th><th class="r">Avg%</th><th>Live</th></tr>${rows.map(({ n, r }) => { const l = live[n]; return `<tr><td>${esc(n)}<br><small>${esc(r.family)} ${r.params !== "-" ? esc(r.params) : ""}</small></td><td><span class="pill ${r.verdict}">${r.verdict}</span></td><td class="r num">${r.new.n}</td><td class="r num">${f2(r.new.win, 0)}</td><td class="r num">${f2(r.new.pf)}</td><td class="r num ${r.new.exp >= 0 ? "up" : "dn"}">${signed(r.new.exp, 2)}</td><td>${l.dir ? `<span class="pill ${l.dir > 0 ? "BUY" : "SELL"}">${l.dir > 0 ? "BUY" : "SELL"}</span>` : "-"}</td></tr>`; }).join("")}</table></div><p class="tag">Compute: ${s.labMs ? s.labMs.toFixed(0) : "?"} ms.</p></div>`; }
+  el.innerHTML = `<div class="card"><h3>${ST.coin} ${tfo(ST.tf).l} · ${rows.length} strategies · ${s.D.n} candles</h3><p class="tag">Har strategy 50% train / 25% validation / 25% final par jaanchi gayi, kharcha ${cfg.cost}% round-trip. Sirf PASS/WEAK/WATCH (aur gated SETUP) signal de sakte hain. FAIL kabhi nahi.</p><div class="scroll"><table><tr><th>Strategy</th><th>Grade</th><th class="r">Trades</th><th class="r">Win%</th><th class="r">PF</th><th class="r">Avg%</th><th class="r" title="random entry se behtar? chhota = achha">p-rand</th><th>Live</th></tr>${rows.map(({ n, r }) => { const l = live[n]; return `<tr><td>${esc(n)}<br><small>${esc(r.family)} ${r.params !== "-" ? esc(r.params) : ""} · SQN ${f2(r.sqn)}${r.note ? " · " + esc(r.note) : ""}</small></td><td><span class="pill ${r.verdict}">${r.verdict}</span></td><td class="r num">${r.new.n}</td><td class="r num">${f2(r.new.win, 0)}</td><td class="r num">${f2(r.new.pf)}</td><td class="r num ${r.new.exp >= 0 ? "up" : "dn"}">${signed(r.new.exp, 2)}</td><td class="r num">${r.ctl == null ? "-" : r.ctl.toFixed(2)}</td><td>${l.dir ? `<span class="pill ${l.dir > 0 ? "BUY" : "SELL"}">${l.dir > 0 ? "BUY" : "SELL"}</span>` : "-"}</td></tr>`; }).join("")}</table></div><p class="tag">Compute: ${s.labMs ? s.labMs.toFixed(0) : "?"} ms.</p></div>`; }
 function renderPaper() { const el = $("#t-paper"), A = ST.acct, st = E.acctStats(A.closed, cfg.capital), eqv = equity(); const fl = A.open.reduce((a, p) => a + (p.sym === ST.coin && ST.price ? E.floating(p, ST.price) + p.realized - p.fees : p.realized - p.fees), 0);
   let h = `<div class="card"><h3>Paper account (nakli paisa)</h3><div class="grid"><div class="kv"><b>Equity</b><span class="num">${eqv.toFixed(2)}</span></div><div class="kv"><b>Open P&L</b><span class="num ${fl >= 0 ? "up" : "dn"}">${signed(fl)}</span></div><div class="kv"><b>Closed trades</b><span>${st.n || 0}</span></div><div class="kv"><b>Win %</b><span>${st.n ? st.win.toFixed(0) + "%" : "--"}</span></div><div class="kv"><b>Profit factor</b><span>${st.n ? st.pf.toFixed(2) : "--"}</span></div><div class="kv"><b>Net / Max DD</b><span class="num">${st.n ? signed(st.net) + " / " + st.dd.toFixed(1) + "%" : "--"}</span></div></div>
   <div class="sw"><span>Auto paper trading (app khuli ho tab)</span><input type="checkbox" id="autoc" ${cfg.auto ? "checked" : ""}></div><p class="tag">Auto ON: validated signal aate hi paper trade khud khulta hai. App band/phone lock = kuch nahi chalta (browser background me nahi chalne deta). Real order kabhi nahi lagta.</p>`;
   const g = guards(ST.coin); if (g.length) h += `<p class="tag warn">Abhi auto block: ${esc(g.join("; "))}</p>`; h += `</div>`;
   for (const p of A.open) h += posCard(p);
+  const ls = E.ledgerStats(ST.ledger), okc = E.ledgerVerify(ST.ledger);
+  h += `<div class="card"><h3>Forward scorecard (app ke diye signals ka asli result)</h3><div class="grid"><div class="kv"><b>Signals</b><span>${ls.total}</span></div><div class="kv"><b>Settled / open</b><span>${ls.settled} / ${ls.open}</span></div><div class="kv"><b>Win %</b><span>${ls.settled ? ls.win.toFixed(0) + "%" : "--"}</span></div><div class="kv"><b>Avg R</b><span>${ls.settled ? signed(ls.avgR) : "--"}</span></div><div class="kv"><b>Profit factor</b><span>${ls.settled && ls.pf === ls.pf ? ls.pf.toFixed(2) : "--"}</span></div><div class="kv"><b>Log chain</b><span class="${okc ? "up" : "dn"}">${okc ? "OK" : "TAMPERED"}</span></div></div>
+  <p class="tag">Har signal issue hote hi append-only log me jata hai (hash-chain), phir agli closed candles par stop/T1/T2/${cfg.horizon}-bar time-exit se khud settle hota hai. Ye backtest nahi, aage ka (forward) record hai. ${Object.entries(ls.by).map(([g, v]) => `${g}: ${v.n} trades, avg ${signed(v.R / v.n)}R`).join(" · ")}</p><details><summary>Signals (${ST.ledger.length})</summary><div class="scroll"><table>${ST.ledger.slice().reverse().slice(0, 30).map(r => `<tr><td>${r.coin} ${tfo(r.tf).l} ${r.dir > 0 ? "BUY" : "SELL"} <span class="pill ${r.grade}">${r.grade}</span><br><small>${esc(r.strategy)} · ${new Date(r.t).toLocaleString()} · entry ${fmtP(r.entry)}</small></td><td class="r num">${r.res && r.res.done ? `<span class="${r.res.ret > 0 ? "up" : "dn"}">${signed(r.res.R)}R</span><br><small>${esc(r.res.why)}</small>` : "<small>open</small>"}</td></tr>`).join("") || `<tr><td class="mut">Abhi koi signal nahi</td></tr>`}</table></div></details></div>`;
   h += `<div class="card"><h3>Journal (${A.closed.length})</h3><div class="scroll"><table><tr><th>Trade</th><th class="r">Net</th></tr>${A.closed.slice().reverse().slice(0, 40).map(t => `<tr><td>${t.sym} ${tfo(t.tf).l} ${t.dir > 0 ? "LONG" : "SHORT"} <span class="pill ${t.verdict}">${t.verdict}</span><br><small>${esc(t.strategy)} · ${esc(t.reason)} · ${new Date(t.closedAt).toLocaleString()}</small></td><td class="r num ${t.net >= 0 ? "up" : "dn"}">${signed(t.net)}</td></tr>`).join("") || `<tr><td class="mut">Abhi koi trade nahi</td><td></td></tr>`}</table></div><div class="row" style="margin-top:8px"><button id="expcsv">CSV export</button><button class="dng" id="resetacct">Reset account</button></div></div>`;
   el.innerHTML = h; $("#autoc").onchange = e => { cfg.auto = e.target.checked; saveCfg(); if (cfg.auto && "Notification" in window && Notification.permission === "default") Notification.requestPermission(); };
   $("#expcsv").onclick = () => { const rows = [["id", "coin", "tf", "dir", "strategy", "grade", "entry", "exit", "reason", "net", "closed"]].concat(A.closed.map(t => [t.id, t.sym, tfo(t.tf).l, t.dir, t.strategy, t.verdict, t.entry, t.exitPx, t.reason, t.net.toFixed(4), new Date(t.closedAt).toISOString()])); const b = new Blob([rows.map(r => r.join(",")).join("\n")], { type: "text/csv" }), a = document.createElement("a"); a.href = URL.createObjectURL(b); a.download = "paper_journal.csv"; a.click(); };
@@ -591,13 +710,13 @@ function renderPaper() { const el = $("#t-paper"), A = ST.acct, st = E.acctStats
 function renderSet() { const el = $("#t-set"); const num = (id, l, v, st = "any") => `<label class="f">${l}<input type="number" id="${id}" value="${v}" step="${st}" inputmode="decimal"></label>`; const chk = (id, l, v) => `<div class="sw"><span>${l}</span><input type="checkbox" id="${id}" ${v ? "checked" : ""}></div>`;
   el.innerHTML = `<div class="card"><h3>Paper account</h3><div class="grid">${num("s_capital", "Capital (USDT)", cfg.capital)}${num("s_riskPct", "Risk per trade %", cfg.riskPct, "0.1")}${num("s_lev", "Max leverage (1 = spot)", cfg.lev, "0.5")}${num("s_feePct", "Fee % per side", cfg.feePct, "0.01")}${num("s_slipPct", "Slippage % per side", cfg.slipPct, "0.01")}${num("s_cost", "Validator cost % (round trip)", cfg.cost, "0.01")}</div></div>
   <div class="card"><h3>Signal rules</h3>${chk("s_allowShort", "Short/SELL signals allowed (futures). Spot ho to band karo", cfg.allowShort)}${chk("s_useWatch", "WATCH grade strategies allowed", cfg.useWatch)}${chk("s_useSetup", "SETUP trial (unproven, aadha risk, gated)", cfg.useSetup)}<div class="grid" style="margin-top:8px">${num("s_maxAge", "Signal max age (candles)", cfg.maxAge, "1")}${num("s_chase", "Chase limit (ATR)", cfg.chase, "0.1")}${num("s_maxPriceAge", "Max price age (sec)", cfg.maxPriceAge, "1")}${num("s_poll", "Price refresh (sec)", cfg.poll, "1")}</div><p class="tag">Cost badhane se strategies zyada FAIL hongi. Isse kam rakhna = khud ko dhokha dena.</p></div>
-  <div class="card"><h3>Risk guards (auto paper)</h3><div class="grid">${num("s_maxOpen", "Max open positions", cfg.maxOpen, "1")}${num("s_dayLossPct", "Daily loss limit %", cfg.dayLossPct, "0.5")}${num("s_dayTrades", "Max trades / day", cfg.dayTrades, "1")}${num("s_lossStreak", "Pause after N losses", cfg.lossStreak, "1")}</div><div class="row" style="margin-top:8px"><span class="mut">Auto timeframes:</span>${TFS.map(t => `<button class="chip ${cfg.autoTfs.includes(t.k) ? "on" : ""}" data-atf="${t.k}">${t.l}</button>`).join("")}</div></div>
+  <div class="card"><h3>Risk guards (auto paper)</h3><div class="grid">${num("s_maxOpen", "Max open positions", cfg.maxOpen, "1")}${num("s_dayLossPct", "Daily loss limit %", cfg.dayLossPct, "0.5")}${num("s_dayTrades", "Max trades / day", cfg.dayTrades, "1")}${num("s_lossStreak", "Pause after N losses", cfg.lossStreak, "1")}${num("s_heatPct", "Portfolio heat limit %", cfg.heatPct, "0.5")}${num("s_ddPct", "7-day drawdown pause %", cfg.ddPct, "0.5")}${num("s_horizon", "Scorecard time-exit (bars)", cfg.horizon, "1")}</div><div class="row" style="margin-top:8px"><span class="mut">Auto timeframes:</span>${TFS.map(t => `<button class="chip ${cfg.autoTfs.includes(t.k) ? "on" : ""}" data-atf="${t.k}">${t.l}</button>`).join("")}</div></div>
   <div class="card"><h3>Alerts &amp; look</h3>${chk("s_alerts", "Alerts (vibrate + notification)", cfg.alerts)}${chk("s_sound", "Beep", cfg.sound)}<div class="row" style="margin-top:8px"><button id="notifbtn">Notification permission do</button><select id="s_theme"><option value="auto">Theme: auto</option><option value="dark">Dark</option><option value="light">Light</option></select></div></div>
   <div class="card"><h3>Self-check (data / errors dhoondhne ke liye)</h3><button class="pri" id="selfcheck">Chalao</button><pre id="scout" style="white-space:pre-wrap;font-size:12px;margin:8px 0 0"></pre></div>
   <div class="card"><h3>Log</h3><pre style="white-space:pre-wrap;font-size:11px;margin:0;color:var(--mut)">${esc(ST.log.join("\n") || "khaali")}</pre></div>
   <div class="card"><h3>Sach aur seemayein</h3><ul class="why"><li>Ye app kabhi real order nahi lagata. Sirf guidance + paper (nakli) trading. Real order aap khud exchange me lagate ho.</li><li>Signal sirf wo strategy deti hai jo pichhle data par out-of-sample jaanch me pass hui. "PASS" ka matlab future profit ya 90% win-rate nahi.</li><li>Data khud aapke phone ke browser se Binance se aata hai (backup: Coinbase, CoinDCX). Source ka naam upar dikhta hai; nakli ya chhupa hua data kabhi nahi.</li><li>Paper trading tabhi chalti hai jab ye page khula ho (browser background me nahi chalne deta).</li><li>Paper results me real exchange ke liquidity, funding aur outage ka poora asar nahi hota.</li></ul></div>`;
   const bind = (id, key, isNum = true, isChk = false) => { const x = $("#" + id); if (!x) return; x.onchange = () => { cfg[key] = isChk ? x.checked : isNum ? (parseFloat(x.value) >= 0 ? parseFloat(x.value) : cfg[key]) : x.value; saveCfg(); if (key === "cost") { Object.values(ST.data).forEach(s => s.sig = ""); loadAll(); } render(); }; };
-  ["capital", "riskPct", "lev", "feePct", "slipPct", "cost", "maxAge", "chase", "maxPriceAge", "poll", "maxOpen", "dayLossPct", "dayTrades", "lossStreak"].forEach(k => bind("s_" + k, k)); ["allowShort", "useWatch", "useSetup", "alerts", "sound"].forEach(k => bind("s_" + k, k, false, true));
+  ["capital", "riskPct", "lev", "feePct", "slipPct", "cost", "maxAge", "chase", "maxPriceAge", "poll", "maxOpen", "dayLossPct", "dayTrades", "lossStreak", "heatPct", "ddPct", "horizon"].forEach(k => bind("s_" + k, k)); ["allowShort", "useWatch", "useSetup", "alerts", "sound"].forEach(k => bind("s_" + k, k, false, true));
   el.querySelectorAll("[data-atf]").forEach(b => b.onclick = () => { const k = b.dataset.atf; cfg.autoTfs = cfg.autoTfs.includes(k) ? cfg.autoTfs.filter(x => x !== k) : cfg.autoTfs.concat(k); saveCfg(); renderSet(); });
   $("#s_theme").value = cfg.theme; $("#s_theme").onchange = e => { cfg.theme = e.target.value; saveCfg(); applyTheme(); };
   $("#notifbtn").onclick = () => { try { Notification.requestPermission().then(p => alert_("Notification: " + p)); } catch (e) { alert_("Ye browser notification support nahi karta"); } };
@@ -630,20 +749,20 @@ function saveCfg() { lsSet("btcm_cfg", cfg); }
 // ---------------- boot ----------------
 document.body.insertAdjacentHTML("beforeend", `<div id="toast" class="banner" hidden style="position:fixed;left:12px;right:12px;bottom:calc(74px + env(safe-area-inset-bottom,0px));z-index:40;max-width:736px;margin:0 auto"></div>`);
 $("#coin").innerHTML = Object.keys(COINS).map(c => `<option>${c}</option>`).join("");
-$("#coin").onchange = async e => { ST.coin = e.target.value; ST.price = null; ST.priceT = 0; ST.pfail = 0; render(); pollPrice(); await loadAll(); lsSet("btcm_sel", { coin: ST.coin, tf: ST.tf }); };
+$("#coin").onchange = async e => { ST.coin = e.target.value; ST.price = null; ST.priceT = 0; ST.pfail = 0; ST.ob = null; ST.prev = null; wsConnect(); render(); pollPrice(); await loadAll(); lsSet("btcm_sel", { coin: ST.coin, tf: ST.tf }); };
 $("#tfchips").onclick = e => { const b = e.target.closest("[data-tf]"); if (!b) return; ST.tf = b.dataset.tf; ST.chartOff = 0; lsSet("btcm_sel", { coin: ST.coin, tf: ST.tf }); render(); };
 $("#nav").onclick = e => { const b = e.target.closest("button"); if (b) setTab(b.dataset.t); };
 document.addEventListener("click", e => { const x = e.target.closest("[data-exit]"); if (x) manualExit(+x.dataset.exit); const g = e.target.closest("[data-gotf]"); if (g) { ST.tf = g.dataset.gotf; setTab("sig"); } const c = e.target.closest("[data-gocoin]"); if (c) { $("#coin").value = c.dataset.gocoin; $("#coin").onchange({ target: $("#coin") }); setTab("sig"); } });
 document.addEventListener("click", e => { if (e.target.id === "zin") { ST.chartN = Math.max(30, Math.round(ST.chartN * 0.7)); drawChart(); } if (e.target.id === "zout") { ST.chartN = Math.min(400, Math.round(ST.chartN * 1.4)); drawChart(); } if (e.target.id === "pl") { ST.chartOff += Math.round(ST.chartN / 3); drawChart(); } if (e.target.id === "pr") { ST.chartOff = Math.max(0, ST.chartOff - Math.round(ST.chartN / 3)); drawChart(); } });
 (function dragPan() { let x0 = null, off0 = 0; document.addEventListener("pointerdown", e => { if (e.target.id === "cv") { x0 = e.clientX; off0 = ST.chartOff; } }); document.addEventListener("pointermove", e => { if (x0 === null) return; const s = slot(ST.coin, ST.tf); if (!s || !s.D) return; const per = ($("#cv").clientWidth - 58) / ST.chartN; ST.chartOff = Math.max(0, Math.min(s.D.n - ST.chartN, off0 + Math.round((e.clientX - x0) / per))); drawChart(); }); document.addEventListener("pointerup", () => x0 = null); })();
 let cycle = 0;
-async function loop() { cycle++; try { await pollPrice(); if (cycle % Math.max(1, Math.round(20 / cfg.poll)) === 0) { await loadTf(ST.coin, ST.tf, false); }
+async function loop() { cycle++; try { if (!ST.wsOk || priceAge() > 6 || cycle % 6 === 0) await pollPrice(); if (ST.src === "Binance" && !ST.wsOk && cycle % 5 === 0) wsConnect(); if (cycle % 2 === 0) updatePreview(); if (cycle % Math.max(1, Math.round(20 / cfg.poll)) === 0) { await loadTf(ST.coin, ST.tf, false); }
     if (cycle % Math.max(1, Math.round(60 / cfg.poll)) === 0) for (const t of TFS) if (t.k !== ST.tf) await loadTf(ST.coin, t.k, false);
     if (cycle % Math.max(1, Math.round(3600 / cfg.poll)) === 0) { Object.values(ST.data).forEach(s => s.sig = ""); }
-    tickPaper(); scanSignals(); render(); } catch (e) { logE("loop: " + e.message); } setTimeout(loop, cfg.poll * 1000); }
-(async function boot() { cfg = Object.assign({}, DEF, lsGet("btcm_cfg", {})); applyTheme(); loadAcct(); const sel = lsGet("btcm_sel", null); if (sel && COINS[sel.coin]) { ST.coin = sel.coin; if (tfo(sel.tf)) ST.tf = sel.tf; } $("#coin").value = ST.coin;
+    tickPaper(); scanSignals(); settleLedger(); if (cycle % Math.max(1, Math.round(300 / cfg.poll)) === 1) pollDeriv(); render(); } catch (e) { logE("loop: " + e.message); } setTimeout(loop, cfg.poll * 1000); }
+(async function boot() { cfg = Object.assign({}, DEF, lsGet("btcm_cfg", {})); applyTheme(); loadAcct(); ledgerLoad(); const sel = lsGet("btcm_sel", null); if (sel && COINS[sel.coin]) { ST.coin = sel.coin; if (tfo(sel.tf)) ST.tf = sel.tf; } $("#coin").value = ST.coin;
   const q = location.hash.match(/src=(\w+)/); if (q && SOURCES.includes(q[1])) ST.src = q[1];
-  render(); await syncClock(); await pollPrice(); if (ST.price === null && ST.pfail > 0) await failover(); await loadAll(); window.__ready = true; loop(); })();
+  render(); await syncClock(); await pollPrice(); if (ST.price === null && ST.pfail > 0) await failover(); wsConnect(); setInterval(watchBars, 1000); setInterval(() => { if (ST.tab !== "chart") { const a = $("#ageline"); if (a) a.textContent = ageText(); } }, 1000); await loadAll(); window.__ready = true; loop(); })();
 window.__ST = ST; window.__E = E; window.__cfg = () => cfg;
 </script>
 </body>
